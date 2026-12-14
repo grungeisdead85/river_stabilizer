@@ -35,13 +35,15 @@ local STATE_KEY = 'river_stabilizer'
 local INLAND_RADIUS = 36        -- tiles inland scanned for river blocks and upstream supply
 local BANK_RADIUS = 20          -- tiles inland monitored for z / z+1 overtopping
 local BANK_CAP = 512            -- max bank guard tiles per exit cluster
+local SUPPLY_PROBE_CAP = 16     -- cached inland river tiles checked before BFS fallback
 local SAMPLE_TICKS = 30         -- ticks per walkable-flip sampling window
 local IDLE_SAMPLE_GAP = 180     -- ticks between sample windows while MONITORING
-local ACTIVE_SAMPLE_GAP = 300   -- ticks between sample windows while ACTIVE
+local ACTIVE_SAMPLE_GAP = 300   -- ticks between sample windows while ACTIVE (< max_target)
 local SETTLE_TICKS = 120        -- ticks to let a depth change settle before re-evaluating
 local ENGAGE_FLIPS = 6          -- walkable flips in SAMPLE_TICKS to engage weir at 6/7
 local ESCALATE_FLIPS = 1        -- flips still occurring below max_target to step up
-local FLOOD_CHECK_TICKS = 10    -- interval for bank overtopping checks
+local FLOOD_CHECK_TICKS = 10    -- fast interval during settle, grace, or wet banks
+local FLOOD_STEADY_TICKS = 50   -- relaxed interval once settled with dry banks
 local FLOOD_STEP_GRACE = 40     -- ticks after a step-down for crest inertia to subside
 local SUPPLY_CHECK_TICKS = 60   -- interval for upstream supply (dam) checks
 local DAMMED_CHECK_TICKS = 120  -- interval to check if a dammed river resumed flowing
@@ -139,7 +141,16 @@ local function free_clusters()
 end
 
 local function make_river_block(blk)
-    local rb = {blk = blk, mask = {}, raw_buf = nil, raw_addr = nil, raw_bytes = 0, primed = false}
+    local rb = {
+        blk = blk,
+        flags = blk.flags,
+        walkable = blk.walkable,
+        mask = {},
+        raw_buf = nil,
+        raw_addr = nil,
+        raw_bytes = 0,
+        primed = false,
+    }
     local ok, bytes, addr = pcall(function() return df.sizeof(blk:_field('walkable')) end)
     if ok and bytes == 512 and addr then
         rb.raw_buf = df.new('uint8_t', 512)
@@ -176,6 +187,21 @@ end
 
 local function has_upstream_supply(cl)
     local is_riv, is_ramp = state.is_river, state.is_river_ramp
+
+    -- Zero-allocation fast path: check cached upstream river probe tiles first.
+    local probes = cl.supply_probes
+    for i = 1, #probes do
+        local p = probes[i]
+        local d = p.desig
+        if d.flow_size >= 5 and not d.liquid_type then
+            local tt = p.tt_col[p.y]
+            if (is_riv[tt] or is_ramp[tt]) and p.occ.building == 0 then
+                return true
+            end
+        end
+    end
+
+    -- Fallback BFS only if all probe tiles dropped below 5/7 (e.g., narrowed/diverted channel).
     local map = df.global.world.map
     local mx, my = map.x_count - 1, map.y_count - 1
     local z = cl.z
@@ -247,12 +273,22 @@ local function build_cluster(seed_tiles, z, side_mask)
     local map = df.global.world.map
     local mx, my, mz = map.x_count - 1, map.y_count - 1, map.z_count - 1
 
+    for _, e in ipairs(seed_tiles) do
+        local b, x, y = e.blk, e.x, e.y
+        e.desig = b.designation[x][y]
+        e.occ = b.occupancy[x][y]
+        e.tt_col = b.tiletype[x]
+        e.temp_col = b.temperature_1[x]
+    end
+
     local cl = {
         z = z,
         side = side_mask,
         edge_tiles = seed_tiles,
         river_blocks = {},
-        bank_tiles = {},
+        bank_groups = {},       -- grouped by map_block: { flags, tiles = { { desig, above_desig }, ... } }
+        bank_count = 0,
+        supply_probes = {},     -- cached river tiles at dist >= 4 for zero-alloc supply checks
         mode = 'MONITORING',    -- MONITORING | ACTIVE | FROZEN | DAMMED | BACKOFF
         target = 0,
         max_target = 6,
@@ -274,7 +310,7 @@ local function build_cluster(seed_tiles, z, side_mask)
     }
 
     local visited = {}
-    local rb_seen, bank_seen = {}, {}
+    local rb_seen, bank_seen, bank_group_map = {}, {}, {}
     local qx, qy, qd = {}, {}, {}
     local head, tail = 1, 0
 
@@ -288,7 +324,7 @@ local function build_cluster(seed_tiles, z, side_mask)
     end
 
     local function try_add_bank(x, y, bz)
-        if #cl.bank_tiles >= BANK_CAP then return end
+        if cl.bank_count >= BANK_CAP then return end
         if x < 0 or y < 0 or x > mx or y > my or bz < 0 or bz > mz then return end
         local k = pos_key(x, y, bz)
         if bank_seen[k] then return end
@@ -298,15 +334,25 @@ local function build_cluster(seed_tiles, z, side_mask)
         local lx, ly = x % 16, y % 16
         local tt = b.tiletype[lx][ly]
         if not floodable[tt] then return end
-        if b.designation[lx][ly].flow_size > 0 then return end
+        local desig = b.designation[lx][ly]
+        if desig.flow_size > 0 then return end
+        local above_desig = nil
         if bz + 1 <= mz then
             local above = dfhack.maps.getTileBlock(x, y, bz + 1)
-            if above and above.designation[lx][ly].flow_size > 0 then return end
+            if above then
+                above_desig = above.designation[lx][ly]
+                if above_desig.flow_size > 0 then return end
+            end
         end
-        cl.bank_tiles[#cl.bank_tiles + 1] = {
-            blk = b, x = lx, y = ly, wx = x, wy = y, z = bz,
-            above_blk = (bz + 1 <= mz) and dfhack.maps.getTileBlock(x, y, bz + 1) or nil,
-        }
+        local bk = block_key(b.map_pos.x // 16, b.map_pos.y // 16, bz)
+        local grp = bank_group_map[bk]
+        if not grp then
+            grp = { flags = b.flags, tiles = {} }
+            bank_group_map[bk] = grp
+            cl.bank_groups[#cl.bank_groups + 1] = grp
+        end
+        grp.tiles[#grp.tiles + 1] = { desig = desig, above_desig = above_desig }
+        cl.bank_count = cl.bank_count + 1
     end
 
     for _, e in ipairs(seed_tiles) do
@@ -345,8 +391,17 @@ local function build_cluster(seed_tiles, z, side_mask)
                             local tt = b.tiletype[lx][ly]
                             if is_riv[tt] or is_ramp[tt] then
                                 add_river_block(b)
+                                local nd = cd + 1
+                                if nd >= 4 and #cl.supply_probes < SUPPLY_PROBE_CAP then
+                                    cl.supply_probes[#cl.supply_probes + 1] = {
+                                        desig = b.designation[lx][ly],
+                                        occ = b.occupancy[lx][ly],
+                                        tt_col = b.tiletype[lx],
+                                        y = ly,
+                                    }
+                                end
                                 tail = tail + 1
-                                qx[tail], qy[tail], qd[tail] = nx, ny, cd + 1
+                                qx[tail], qy[tail], qd[tail] = nx, ny, nd
                             end
                         end
                     end
@@ -452,9 +507,11 @@ end
 
 local function cluster_has_unfrozen_exit(cl)
     local is_riv, is_ramp = state.is_river, state.is_river_ramp
-    for _, e in ipairs(cl.edge_tiles) do
-        local tt = e.blk.tiletype[e.x][e.y]
-        if (is_riv[tt] or is_ramp[tt]) and e.blk.temperature_1[e.x][e.y] > FREEZE_TEMP then
+    local edges = cl.edge_tiles
+    for i = 1, #edges do
+        local e = edges[i]
+        local tt = e.tt_col[e.y]
+        if (is_riv[tt] or is_ramp[tt]) and e.temp_col[e.y] > FREEZE_TEMP then
             return true
         end
     end
@@ -464,12 +521,11 @@ end
 local function prime_walkable_sample(cl)
     local memcmp, memmove = dfhack.internal.memcmp, dfhack.internal.memmove
     for _, rb in ipairs(cl.river_blocks) do
-        local b = rb.blk
         if not rb.primed or not rb.raw_buf or memcmp(rb.raw_buf, rb.raw_addr, rb.raw_bytes) ~= 0 then
             if rb.raw_buf then memmove(rb.raw_buf, rb.raw_addr, rb.raw_bytes) end
-            local m = rb.mask
+            local walk, m = rb.walkable, rb.mask
             for x = 0, 15 do
-                local col = b.walkable[x]
+                local col = walk[x]
                 local base = x * 16
                 for y = 0, 15 do m[base + y] = col[y] > 0 end
             end
@@ -483,13 +539,13 @@ local function step_walkable_sample(cl)
     local memcmp, memmove = dfhack.internal.memcmp, dfhack.internal.memmove
 
     for _, rb in ipairs(cl.river_blocks) do
-        local b = rb.blk
-        local active = b.flags.update_liquid or b.flags.update_liquid_twice
+        local flags = rb.flags
+        local active = flags.update_liquid or flags.update_liquid_twice
         if not rb.primed then
             if rb.raw_buf then memmove(rb.raw_buf, rb.raw_addr, rb.raw_bytes) end
-            local m = rb.mask
+            local walk, m = rb.walkable, rb.mask
             for x = 0, 15 do
-                local col = b.walkable[x]
+                local col = walk[x]
                 local base = x * 16
                 for y = 0, 15 do m[base + y] = col[y] > 0 end
             end
@@ -501,9 +557,9 @@ local function step_walkable_sample(cl)
                 if changed then memmove(rb.raw_buf, rb.raw_addr, rb.raw_bytes) end
             end
             if changed then
-                local m = rb.mask
+                local walk, m = rb.walkable, rb.mask
                 for x = 0, 15 do
-                    local col = b.walkable[x]
+                    local col = walk[x]
                     local base = x * 16
                     for y = 0, 15 do
                         local w = col[y] > 0
@@ -519,26 +575,27 @@ local function step_walkable_sample(cl)
     return flips
 end
 
+-- Returns true if banks show active water (keeps flood checks on the fast cadence).
 local function check_flood_guard(cl)
     local wet_tiles, deep_tiles, water_sum, max_depth = 0, 0, 0, 0
-    local checked = {}
-    for _, bt in ipairs(cl.bank_tiles) do
-        local b = bt.blk
-        local act = checked[b]
-        if act == nil then
-            act = b.flags.update_liquid or b.flags.update_liquid_twice
-            checked[b] = act
-        end
-        if act then
-            local d = b.designation[bt.x][bt.y]
-            local f = d.flow_size
-            if f > 0 and not d.liquid_type then
-                local from_above = bt.above_blk and bt.above_blk.designation[bt.x][bt.y].flow_size > 0
-                if not from_above then
-                    wet_tiles = wet_tiles + 1
-                    water_sum = water_sum + f
-                    if f >= 2 then deep_tiles = deep_tiles + 1 end
-                    if f > max_depth then max_depth = f end
+    local groups = cl.bank_groups
+    for i = 1, #groups do
+        local g = groups[i]
+        local fl = g.flags
+        if fl.update_liquid or fl.update_liquid_twice then
+            local tiles = g.tiles
+            for j = 1, #tiles do
+                local bt = tiles[j]
+                local d = bt.desig
+                local f = d.flow_size
+                if f > 0 and not d.liquid_type then
+                    local ad = bt.above_desig
+                    if not (ad and ad.flow_size > 0) then
+                        wet_tiles = wet_tiles + 1
+                        water_sum = water_sum + f
+                        if f >= 2 then deep_tiles = deep_tiles + 1 end
+                        if f > max_depth then max_depth = f end
+                    end
                 end
             end
         end
@@ -548,19 +605,19 @@ local function check_flood_guard(cl)
         cl.flood_warn = 0
         cl.bank_water = water_sum
         cl.flood_rebaseline = false
-        return
+        return wet_tiles > 0
     end
 
     local severe = (max_depth >= 4)
     if not severe then
         if state.tick < cl.flood_grace_until then
-            return
+            return true
         end
         if cl.flood_rebaseline then
             cl.bank_water = water_sum
             cl.flood_rebaseline = false
             cl.flood_warn = 0
-            return
+            return true
         end
     end
 
@@ -591,33 +648,49 @@ local function check_flood_guard(cl)
             cl.bank_water = water_sum
         end
     end
+    return true
 end
 
 local function clamp_exit(cl, target)
     local is_riv, is_ramp = state.is_river, state.is_river_ramp
-    for i = 1, #cl.edge_tiles do
-        local e = cl.edge_tiles[i]
-        local b = e.blk
-        local x, y = e.x, e.y
-        local tt = b.tiletype[x][y]
-        if (is_riv[tt] or is_ramp[tt]) and b.temperature_1[x][y] > FREEZE_TEMP
-                and b.occupancy[x][y].building == 0 then
-            local d = b.designation[x][y]
-            if not d.liquid_type and d.flow_size < target then
+    local edges = cl.edge_tiles
+    for i = 1, #edges do
+        local e = edges[i]
+        local d = e.desig
+        if d.flow_size < target then
+            local tt = e.tt_col[e.y]
+            if (is_riv[tt] or is_ramp[tt]) and e.temp_col[e.y] > FREEZE_TEMP
+                    and e.occ.building == 0 and not d.liquid_type then
                 d.flow_size = target
             end
         end
     end
 end
 
+-- Thaw watch for maps with no exit clusters. Only fires on a tile rescan() would
+-- actually turn into a cluster: an outward-facing River/RiverRamp on the border
+-- strip, now above freezing. Checking every River tile in the block (inland ones
+-- included) let a warm inland tile trigger a full map_blocks rescan that built
+-- zero clusters, so the same rescan repeated every THAW_CHECK_TICKS forever.
 local function check_border_thaw()
-    local is_riv = state.is_river
+    local is_riv, is_ramp, outward = state.is_river, state.is_river_ramp, state.outward_mask
+    local map = df.global.world.map
+    local mx, my = map.x_count - 1, map.y_count - 1
     for _, b in ipairs(state.border_watch) do
+        local px, py = b.map_pos.x, b.map_pos.y
         for x = 0, 15 do
+            local tt_col = b.tiletype[x]
+            local temp_col = b.temperature_1[x]
             for y = 0, 15 do
-                if is_riv[b.tiletype[x][y]] and b.temperature_1[x][y] > FREEZE_TEMP then
-                    rescan()
-                    return
+                -- Same border strip and outward test rescan() uses to seed clusters
+                local bmask = border_mask_of(px + x, py + y, mx, my)
+                if bmask ~= 0 then
+                    local tt = tt_col[y]
+                    if (is_riv[tt] or is_ramp[tt]) and (bmask & (outward[tt] or 0)) ~= 0
+                            and temp_col[y] > FREEZE_TEMP then
+                        rescan()
+                        return
+                    end
                 end
             end
         end
@@ -668,8 +741,9 @@ local function on_tick()
                 clamp_exit(cl, cl.target)
 
                 if t >= cl.next_flood_tick then
-                    cl.next_flood_tick = t + FLOOD_CHECK_TICKS
-                    check_flood_guard(cl)
+                    local wet = check_flood_guard(cl)
+                    local fast = wet or t < cl.settle_until or t < cl.flood_grace_until
+                    cl.next_flood_tick = t + (fast and FLOOD_CHECK_TICKS or FLOOD_STEADY_TICKS)
                 end
 
                 if cl.mode == 'ACTIVE' and t >= cl.next_supply_tick then
@@ -692,7 +766,9 @@ local function on_tick()
                 end
             end
 
-            if (cl.mode == 'MONITORING' or cl.mode == 'ACTIVE') and t >= cl.settle_until then
+            local needs_sample = (cl.mode == 'MONITORING')
+                or (cl.mode == 'ACTIVE' and cl.target < cl.max_target)
+            if needs_sample and t >= cl.settle_until then
                 if not cl.sampling and t >= cl.next_sample_tick then
                     if not cluster_has_unfrozen_exit(cl) then
                         cl.mode = 'FROZEN'
@@ -788,13 +864,13 @@ function print_status()
     for i, cl in ipairs(state.clusters) do
         local active_rb = 0
         for _, rb in ipairs(cl.river_blocks) do
-            if rb.blk.flags.update_liquid or rb.blk.flags.update_liquid_twice then
+            if rb.flags.update_liquid or rb.flags.update_liquid_twice then
                 active_rb = active_rb + 1
             end
         end
         print(('  #%d z=%d side=%s | mode=%s target=%d/7 (max %d) | edge=%d blocks=%d(%d act) banks=%d | flips=%d/%dt floods=%d'):format(
             i, cl.z, side_label(cl.side), cl.mode, cl.target, cl.max_target,
-            #cl.edge_tiles, #cl.river_blocks, active_rb, #cl.bank_tiles,
+            #cl.edge_tiles, #cl.river_blocks, active_rb, cl.bank_count,
             cl.last_flips, SAMPLE_TICKS, cl.flood_events
         ))
     end
